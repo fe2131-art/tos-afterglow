@@ -1,0 +1,105 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Afterglow: self-hosted QR photo collection and live wall for
+    # gatherings in a single container (FastAPI + SQLite + React
+    # SPA), packaged unmodified from the official zangle/afterglow
+    # Docker Hub image, version-pinned to the 0.12.0 tag, not
+    # latest. Apache-2.0 licensed (see upstream-LICENSE.txt;
+    # confirmed from the upstream GitHub repository
+    # Zangle-0/afterglow, tag v0.12.0, LICENSE file, 2026-12-19).
+    # The image label also lists MIT portions (vendored Fussel
+    # privacy package, see upstream LICENSE-MIT / NOTICE); the
+    # project code itself is Apache-2.0.
+    # One container, one published port: only the web UI (8000
+    # inside the container) is published, at <NAS>:19519.
+    # No external database is used: the SQLite database lives in
+    # /app/config and the uploaded originals, published variants
+    # and partial chunks live in /app/data. Deleting the app data
+    # folder deletes all events and photos; back it up before
+    # upgrading (upstream ships scripts/backup.sh for this).
+    image: zangle/afterglow:0.12.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      # CONFIG_DIR / UPLOAD_DIR are the two storage roots the
+      # upstream v0.12.0 two-directory layout expects (README,
+      # config.py): CONFIG_DIR holds afterglow.db and the
+      # optional afterglow.env file, UPLOAD_DIR holds originals,
+      # published variants and partial chunks. These are also
+      # the image defaults (ENV in the Dockerfile), stated
+      # explicitly so the layout never depends on a default.
+      - CONFIG_DIR=/app/config
+      - UPLOAD_DIR=/app/data
+      # PORT is the in-container listen port (image default
+      # 8000; upstream README). The published host port is
+      # 19519 (see ports below).
+      - PORT=8000
+      # Upload size limits, upstream defaults (README config
+      # table): 25 MB per photo, 500 MB per video.
+      - MAX_UPLOAD_MB=25
+      - MAX_VIDEO_MB=500
+      # HOME is set explicitly (V1 remediation, D18 lesson):
+      # the image runs as uid 10001 (useradd --create-home in
+      # the Dockerfile) and HOME=/home/appuser is that user's
+      # home, so nothing resolves data paths against "/".
+      - HOME=/home/appuser
+      # ADMIN_PASSWORD is deliberately NOT set here: a literal
+      # secret must never be baked into the package. See the
+      # entrypoint wrapper below (gotify pattern): a random
+      # password is generated on first start and kept in the
+      # config volume. Without it the app still starts, but
+      # /admin login answers 503 "Admin password is not
+      # configured on the server" (upstream api.py), so the
+      # host could create no event at all.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/app/config
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/data
+    ports:
+      - "19519:8000"
+    # user: "10001:10001" is the image's own non-root user
+    # (Dockerfile: useradd --uid 10001 appuser, USER appuser;
+    # upstream docker-compose.hub.yml also uses
+    # user: 10001:10001). All writes go to the two volumes
+    # above, which the image chowns to appuser at build time;
+    # the TOS installer must chown the app data folder to
+    # 10001:10001 the same way. No privileged mode, host
+    # networking or device access is requested. This non-root
+    # user is disclosed in the .lang in all 26 languages.
+    user: "10001:10001"
+    # First-boot admin password (gotify pattern): the wrapper
+    # generates a random 64-hex-character password on first
+    # start, stores it as /app/config/.admin_password (mode
+    # 600) in the TOS data folder and exports it as
+    # ADMIN_PASSWORD, then execs the stock server command
+    # (uvicorn, same as the image CMD). On later starts the
+    # file is reused, so the password and the admin-session
+    # signing key derived from it stay stable across restarts.
+    # There is no default password. Read the password from
+    # the .admin_password file in the app data folder to log
+    # in at /admin. The file lives next to afterglow.db, never
+    # in the package. [UNCONFIRMED: the boot check must confirm
+    # the wrapper actually starts uvicorn as uid 10001 and
+    # that /admin accepts the generated password.]
+    entrypoint: ["sh", "-c", "if [ ! -s /app/config/.admin_password ]; then head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /app/config/.admin_password && chmod 600 /app/config/.admin_password; fi; export ADMIN_PASSWORD=$(cat /app/config/.admin_password); exec uvicorn afterglow.main:app --host 0.0.0.0 --port 8000"]
+    # Healthcheck: the image ships its own HEALTHCHECK with the
+    # same probe, repeated here so the probe is visible in the
+    # package. /healthz answers 200 {"status":"ok","ffmpeg":true,
+    # "libx264":true} when healthy (upstream README, Dockerfile);
+    # the probe also requires ffmpeg and libx264 true, because
+    # video uploads return 503 ffmpeg_unavailable without them.
+    # No curl/wget is needed: the image is python:3.12-slim and
+    # the probe uses the standard library, exactly as the
+    # Dockerfile HEALTHCHECK does.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,os,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/healthz', timeout=4)); raise SystemExit(0 if d.get('status')=='ok' and d.get('ffmpeg') is True and d.get('libx264') is True else 1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+x-app-meta:
+  web:
+    port: 19519
+    protocol: http
